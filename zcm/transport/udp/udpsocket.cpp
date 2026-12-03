@@ -1,5 +1,6 @@
 #include "udpsocket.hpp"
 #include "buffers.hpp"
+#include <climits>
 
 // Platform specifics
 #ifdef WIN32
@@ -32,6 +33,32 @@ struct Platform
     {
         // UNIMPL
     }
+
+    static bool waitUntilData(SOCKET fd, unsigned timeoutMs)
+    {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(fd, &fds);
+
+        unsigned timeoutS = timeoutMs / 1000;
+        unsigned timeoutUs = (timeoutMs - timeoutS * 1000) * 1000;
+        struct timeval tm = {
+            timeoutS,  /* seconds */
+            timeoutUs, /* micros */
+        };
+
+        int status = select(fd + 1, &fds, 0, 0, &tm);
+        if (status == 0) {
+            // timeout
+            return false;
+        } else if (FD_ISSET(fd, &fds)) {
+            // data is available
+            return true;
+        } else {
+            perror("udp_read_packet -- select:");
+            return false;
+        }
+    }
 };
 #else
 struct Platform
@@ -56,6 +83,16 @@ struct Platform
 #ifdef __linux__
         // TODO
 #endif
+    }
+
+    static bool waitUntilData(SOCKET fd, unsigned timeoutMs)
+    {
+        struct pollfd pfd = {fd, POLLIN, 0};
+        int timeout = static_cast<int>(std::min(timeoutMs, static_cast<unsigned>(INT_MAX)));
+        int status = poll(&pfd, 1, timeout);
+        if (status < 0)
+            perror("udp_read_packet -- poll:");
+        return status > 0 && (pfd.revents & POLLIN);
     }
 };
 #endif
@@ -213,29 +250,7 @@ size_t UDPSocket::getSendBufSize()
 bool UDPSocket::waitUntilData(unsigned timeoutMs)
 {
     assert(isOpen());
-
-    fd_set fds;
-    FD_ZERO(&fds);
-    FD_SET(fd, &fds);
-
-    unsigned timeoutS = timeoutMs / 1000;
-    unsigned timeoutUs = (timeoutMs - timeoutS * 1000) * 1000;
-    struct timeval tm = {
-        timeoutS,  /* seconds */
-        timeoutUs, /* micros */
-    };
-
-    int status = select(fd + 1, &fds, 0, 0, &tm);
-    if (status == 0) {
-        // timeout
-        return false;
-    } else if (FD_ISSET(fd, &fds)) {
-        // data is available
-        return true;
-    } else {
-        perror("udp_read_packet -- select:");
-        return false;
-    }
+    return Platform::waitUntilData(fd, timeoutMs);
 }
 
 int UDPSocket::recvPacket(Packet *pkt)
@@ -353,14 +368,16 @@ ssize_t UDPSocket::sendBuffers(const UDPAddress& dest, const char *a, size_t ale
 
 bool UDPSocket::checkConnection(const string& ip, u16 port)
 {
+    UDPSocket probe;
+    if (!probe.init())
+        return false;
+
     UDPAddress addr{ip, port};
-    SOCKET testfd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (connect(testfd, addr.getAddrPtr(), addr.getAddrSize()) < 0) {
+    if (connect(probe.fd, addr.getAddrPtr(), addr.getAddrSize()) < 0) {
         perror ("connect");
         Platform::checkRoutingTable(addr);
         return false;
     }
-    Platform::closesocket(testfd);
     return true;
 }
 
